@@ -89,6 +89,7 @@ function defaults() {
         sbCategories: ['sponsor', 'selfpromo', 'interaction', 'intro', 'outro', 'music_offtopic'], // looked up, sent in extras  // a prefetched stream lookup is used this long (ytfetch: 30 min, URLs: ~6 h)
         headMarginMs: 1500,  // on the head file: wait for audio.m4a this close to the head's end
         tickGapMaxMs: 2000,  // no player time for longer = the car holds our sound: the clock stays where the times stopped
+        hudRetryMs: 300000,  // the cluster's list failed HUD_TRIES times in a row: tried again after this
         audioRetryMs: 1000,  // the audio start (connect + playFile) failed: tried once more after this
         audioBusyWaitsMs: [1000, 2000, 3000, 4000],   // the car refused the route (E_NOT_POSSIBLE): asked again after each
         underrunWaitMs: 500, // the player ran dry (underrun): started again at the clock after this
@@ -1444,7 +1445,8 @@ function Daemon(o) {
         error: (v) => this.onPlaybackError(v)
     });
     this.audio.preList = () => this.hudList();
-    this.hudOff = false;   // the player refused the list once (older firmware): not asked again until a restart
+    this.hud = {};         // the list's two calls: method -> {off, fails, until} (hudCall)
+    this.hudModeAt = null; // {cur, conn}: the play and the connection the list mode was last set for
     this.childFetch = !this.opts.ytRequest;
     if (this.childFetch) this.opts.ytRequest = (m, u, h, b, t) => this.fetch({ method: m, url: u, headers: h, body: b, timeoutMs: t });
     this.fetchUid = null;
@@ -3870,30 +3872,54 @@ Daemon.prototype.recover = async function () {
 // ---- the cluster's and head-up display's list
 // What the instrument cluster and the head-up display list for the media source (else "No entries"): the video playing,
 // then the app's upcoming ones (play's `next`). Given to the player just BEFORE each playFile (Audio.beforePlayFile):
-// createPlaylist while it plays stops the sound (seen on the car). The combined-list mode is set once per player proxy.
-// A player without createPlaylist (the built-in description, older firmware) or that refuses it: logged once, the list
-// is not asked again until the service restarts, and playback goes on as before.
+// createPlaylist while it plays stops the sound (seen on the car). The combined-list mode is set
+// again for each video and each new connection: another source may have changed it meanwhile.
+// A call that fails never stops playback (hudCall).
 // The head-up display's top line, "Online source", is the car's own label for this player slot: setDeviceInfoName was
 // answered OK but left deviceInfo's name empty (type INT_MASS_STORAGE, set by the player), so RideTube does not set it.
 Daemon.prototype.hudList = async function () {
     const mp = this.audio.mp, c = this.cur;
-    if (!mp || !c || this.hudOff) return;
+    if (!mp || !c) return;
     const meta = readMeta(c.dir, c.id);
     const item = (pos, id, title, channel) => ({ pos: pos, id: Buffer.from(id, 'ascii'),
         metadata: [{ key: 'TITLE', value: { stringValue: title } }, { key: 'ARTIST', value: { stringValue: channel } }] });
     const list = [item(0, c.id, hudText(meta.title !== c.id ? meta.title : c.title || c.id) || c.id, hudText(meta.channel))]
         .concat((c.next || []).map((x, i) => item(i + 1, x.id, x.title, x.channel)));
-    const ok = (what, r) => { if (r && r.EntError && r.EntError !== 'OK') throw new Error(what + ' ' + r.EntError); };
-    try {
-        ok('createPlaylist', await mp.callMethod('createPlaylist', { newPlaylist: list }, 3000));
-        if (this.audio.hudMode !== mp) {
-            ok('setCombiListMode', await mp.callMethod('setCombiListMode', { combiListMode: 'COMPLETE_PLAYLIST' }, 3000));
-            this.audio.hudMode = mp;
-        }
-    } catch (e) {
-        this.hudOff = true;
-        this.log('cluster list: off (' + (e && e.message || e) + ')');
+    if (!await this.hudCall(mp, 'createPlaylist', { newPlaylist: list })) return;
+    const conn = this.audio.connId, at = this.hudModeAt;
+    if (at && at.cur === c && at.conn === conn) return;
+    if (await this.hudCall(mp, 'setCombiListMode', { combiListMode: 'COMPLETE_PLAYLIST' })) this.hudModeAt = { cur: c, conn: conn };
+};
+// One of the list's calls -> true when the player took it. A player that can't (the built-in description lacks the
+// method, or it answers NOT_SUPPORTED): logged once, not asked again until the service restarts. Any other failure (no
+// answer in 3 s, NOT_AVAILABLE: a car still starting, say) is tried again with the next playFile; after HUD_TRIES in a
+// row only every hudRetryMs, so a player that never answers does not hold up each video.
+const HUD_TRIES = 3;
+Daemon.prototype.hudCall = async function (mp, method, args) {
+    const st = this.hud[method] || (this.hud[method] = { off: false, fails: 0, until: 0 });
+    const now = () => process.uptime() * 1000;   // not Date.now(): the car's clock can jump when it is set
+    if (st.off || now() < st.until) return false;
+    let why;
+    if ((this.audio.from || {}).MediaPlayer === 'built-in') {
+        st.off = true;
+        why = 'not in the built-in description';
+    } else {
+        try {
+            const r = await mp.callMethod(method, args, 3000);
+            if (!r || !r.EntError || r.EntError === 'OK') {
+                if (st.fails) this.log('cluster list: ' + method + ' works again');
+                st.fails = 0;
+                return true;
+            }
+            st.off = r.EntError === 'NOT_SUPPORTED';
+            why = r.EntError;
+        } catch (e) { why = String(e && e.message || e); }
     }
+    st.fails++;
+    if (!st.off && st.fails >= HUD_TRIES) st.until = now() + this.opts.hudRetryMs;
+    this.log('cluster list: ' + method + (st.off ? ' off (' : ' failed (') + why + ')' +
+        (st.off ? '' : st.until > now() ? ', again in ' + Math.round(this.opts.hudRetryMs / 1000) + ' s' : ', again with the next file'));
+    return false;
 };
 
 // ---- ytdec
